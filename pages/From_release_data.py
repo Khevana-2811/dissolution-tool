@@ -106,71 +106,149 @@ def time_to_percent(table, target):
     return None
 
 
-def read_release_file(file, as_fraction):
-    """First column = time. Every other numeric column = one profile (vessel)."""
-    if file.name.endswith(".csv"):
-        df = pd.read_csv(file)
+def read_release_file(file, as_fraction, multiple_batches=False, with_vessels=False):
+    """Read release profiles in one of the four supported batch/vessel layouts."""
+    try:
+        if file.name.lower().endswith(".csv"):
+            raw = pd.read_csv(file)
+        else:
+            raw = pd.read_excel(file)
+    except Exception as exc:
+        return None, f"Could not read the file: {exc}"
+
+    if raw.shape[1] < 2:
+        return None, "The file needs a time column followed by at least one release column."
+
+    raw = raw.copy()
+    time_col = str(raw.columns[0])
+    raw = raw.rename(columns={raw.columns[0]: "Time"})
+    raw.columns = ["Time"] + [str(c).strip() for c in raw.columns[1:]]
+    release_cols = list(raw.columns[1:])
+
+    groups = {}
+    if multiple_batches and with_vessels:
+        import re
+        for col in release_cols:
+            match = re.fullmatch(r"(B\d+)[-_](V\d+)", col, flags=re.IGNORECASE)
+            if not match:
+                return None, (
+                    f"Column '{col}' does not match the required format. Use B1-V1, B1-V2, "
+                    "B2-V1, B2-V2, etc."
+                )
+            batch = match.group(1).upper()
+            groups.setdefault(batch, []).append(col)
+    elif multiple_batches:
+        import re
+        for col in release_cols:
+            if not re.fullmatch(r"B\d+", col, flags=re.IGNORECASE):
+                return None, f"Column '{col}' should be named B1, B2, B3, etc."
+            groups[col.upper()] = [col]
+    elif with_vessels:
+        import re
+        for col in release_cols:
+            if not re.fullmatch(r"V\d+", col, flags=re.IGNORECASE):
+                return None, f"Column '{col}' should be named V1, V2, V3, etc."
+        groups["Batch 1"] = release_cols
     else:
-        df = pd.read_excel(file)
-    if df.shape[1] < 2:
-        return None, "The file needs at least two columns: time first, then cumulative release."
-    df = df.copy()
-    df.columns = ["Time"] + [str(c) for c in df.columns[1:]]
-    columns = list(df.columns[1:])
-    for name in ["Time"] + columns:
-        df[name] = pd.to_numeric(df[name], errors="coerce")
-    columns = [c for c in columns if df[c].notna().any()]
-    if len(columns) == 0:
-        return None, "No numeric release columns were found. Put time in the first column and cumulative release in the next ones."
-    data = df[["Time"] + columns].dropna(subset=["Time"])
-    data = data[~data[columns].isna().all(axis=1)]
-    partial = data[columns].isna().any(axis=1)
-    dropped = list(data.loc[partial, "Time"])
-    data = data[~partial]
-    zero_rows = data["Time"] <= 0
-    data = data[~zero_rows].sort_values("Time").reset_index(drop=True)
-    if as_fraction:
-        data[columns] = data[columns] * 100
-    return {
-        "data": data,
-        "columns": columns,
-        "dropped": dropped,
-        "zero_removed": int(zero_rows.sum()),
-    }, None
+        if len(release_cols) != 1 or release_cols[0].strip().lower() != "release_percent":
+            return None, "For a single batch without vessels, use exactly one release column named Release_percent."
+        groups["Batch 1"] = release_cols
+
+    batches = {}
+    for batch, cols in groups.items():
+        part = raw[["Time"] + cols].copy()
+        for name in ["Time"] + cols:
+            part[name] = pd.to_numeric(part[name], errors="coerce")
+        cols = [c for c in cols if part[c].notna().any()]
+        if not cols:
+            return None, f"No numeric release values were found for {batch}."
+        part = part[["Time"] + cols].dropna(subset=["Time"])
+        part = part[~part[cols].isna().all(axis=1)]
+        partial = part[cols].isna().any(axis=1)
+        dropped = list(part.loc[partial, "Time"])
+        part = part[~partial]
+        zero_rows = part["Time"] <= 0
+        part = part[~zero_rows].sort_values("Time").reset_index(drop=True)
+        if as_fraction:
+            part[cols] = part[cols] * 100
+        batches[batch] = {
+            "data": part,
+            "columns": cols,
+            "dropped": dropped,
+            "zero_removed": int(zero_rows.sum()),
+        }
+
+    if not batches:
+        return None, "No valid batch profiles were found."
+    return {"batches": batches, "batch_names": list(batches)}, None
 
 
-def example_file():
-    sample = pd.DataFrame({
-        "Time_h": [1, 2, 4, 6, 8],
-        "Release_percent": [24.3, 35.3, 49.39, 59.10, 68.80],
-    })
+def example_file(input_mode, vessel_mode, time_unit="h"):
+    """Create an example worksheet matching the selected batch/vessel layout."""
+    times = [1, 2, 4, 6, 8] if time_unit == "h" else [30, 60, 120, 180, 240]
+    time_col = "Time_h" if time_unit == "h" else "Time_min"
+    base = [24.3, 35.3, 49.39, 59.10, 68.80]
+    multiple = input_mode == "Multiple batches (same worksheet)"
+    vessels = vessel_mode == "With vessels / replicates"
+    data = {time_col: times}
+
+    if multiple and vessels:
+        for batch_no, offset in [(1, 0.0), (2, -2.5)]:
+            for vessel_no, vessel_offset in [(1, 0.0), (2, -0.5), (3, 0.5)]:
+                data[f"B{batch_no}-V{vessel_no}"] = [round(x + offset + vessel_offset, 2) for x in base]
+        filename = "MultipleBatches_WithVessels.xlsx"
+    elif multiple:
+        for batch_no, offset in [(1, 0.0), (2, -2.5), (3, 2.0)]:
+            data[f"B{batch_no}"] = [round(x + offset, 2) for x in base]
+        filename = "MultipleBatches_WithoutVessels.xlsx"
+    elif vessels:
+        for vessel_no, offset in [(1, 0.0), (2, -0.5), (3, 0.5)]:
+            data[f"V{vessel_no}"] = [round(x + offset, 2) for x in base]
+        filename = "SingleBatch_WithVessels.xlsx"
+    else:
+        data["Release_percent"] = base
+        filename = "SingleBatch_WithoutVessels.xlsx"
+
     buffer = io.BytesIO()
-    sample.to_excel(buffer, index=False)
-    return buffer.getvalue()
+    pd.DataFrame(data).to_excel(buffer, index=False)
+    return buffer.getvalue(), filename
 
 
-def show_welcome():
-    st.subheader("How to use this page")
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        with st.container(border=True):
-            st.markdown("**1. Check the side panel**")
-            st.write("Choose the time unit of your file, whether release is in percent or as a fraction, and the dosage form shape.")
-    with c2:
-        with st.container(border=True):
-            st.markdown("**2. Upload your file**")
-            st.write("First column: time. Next column(s): cumulative release. Several release columns are treated as replicate vessels.")
-    with c3:
-        with st.container(border=True):
-            st.markdown("**3. Read your results**")
-            st.write("Release models, the release mechanism, a plain-language explanation, and f1 / f2 against a reference.")
-    st.markdown("**Your file should look like this:**")
-    st.dataframe(pd.DataFrame({
-        "Time_h": [1, 2, 4, 6, 8],
-        "Release_percent": [24.3, 35.3, 49.39, 59.10, 68.80],
-    }))
-    st.caption("Example values: one formulation from Kanwal et al., Drug Des Devel Ther 2021;15:2193-2210. Do not add a row for time zero. It is ignored.")
-    st.download_button("Download this example file", data=example_file(), file_name="example_release_data.xlsx")
+def show_file_instructions(input_mode, vessel_mode, time_unit="h"):
+    """Display the same dynamic format guide used on the main Dissolution Analyzer page."""
+    multiple = input_mode == "Multiple batches (same worksheet)"
+    vessels = vessel_mode == "With vessels / replicates"
+    time_col = "Time_h" if time_unit == "h" else "Time_min"
+
+    if multiple and vessels:
+        expected = f"{time_col}, B1-V1, B1-V2, B1-V3, B2-V1, B2-V2, B2-V3, ..."
+        filename_hint = "MultipleBatches_WithVessels.xlsx"
+        instruction = "Use one worksheet for all batches. Name each column with the batch and vessel number, joined by a hyphen: B1-V1, B1-V2, B2-V1, B2-V2, and so on. Keep the same vessel numbering pattern for each batch."
+        preview = pd.DataFrame({time_col: [1, 2, 4], "B1-V1": [24.3, 35.3, 49.4], "B1-V2": [23.8, 34.9, 48.8], "B1-V3": [24.8, 35.8, 50.0], "B2-V1": [21.8, 33.1, 47.4], "B2-V2": [22.1, 33.4, 47.8], "B2-V3": [22.5, 33.8, 48.2]})
+    elif multiple:
+        expected = f"{time_col}, B1, B2, B3, ..."
+        filename_hint = "MultipleBatches_WithoutVessels.xlsx"
+        instruction = "Use one worksheet for all batches. Give each batch its own column, named B1, B2, B3, and so on. Each column should contain that batch's cumulative release readings."
+        preview = pd.DataFrame({time_col: [1, 2, 4], "B1": [24.3, 35.3, 49.4], "B2": [21.8, 33.1, 47.4], "B3": [27.0, 38.2, 52.0]})
+    elif vessels:
+        expected = f"{time_col}, V1, V2, V3, ..."
+        filename_hint = "SingleBatch_WithVessels.xlsx"
+        instruction = "Use one worksheet for the single batch. Give each vessel/replicate its own column, named V1, V2, V3, and so on."
+        preview = pd.DataFrame({time_col: [1, 2, 4], "V1": [24.3, 35.3, 49.4], "V2": [23.8, 34.9, 48.8], "V3": [24.8, 35.8, 50.0]})
+    else:
+        expected = f"{time_col}, Release_percent"
+        filename_hint = "SingleBatch_WithoutVessels.xlsx"
+        instruction = "Use one worksheet with one cumulative release column for the single batch. Name the reading column Release_percent."
+        preview = pd.DataFrame({time_col: [1, 2, 4], "Release_percent": [24.3, 35.3, 49.4]})
+
+    with st.expander("📄 File format instructions and example", expanded=True):
+        st.write(instruction)
+        st.markdown(f"**Required column headings:** `{expected}`")
+        st.caption(f"Suggested file name: {filename_hint} (the name is for your convenience; the column headings are what the analyzer checks).")
+        st.dataframe(preview, use_container_width=True, hide_index=True)
+        payload, filename = example_file(input_mode, vessel_mode, time_unit)
+        st.download_button("⬇️ Download example Excel file for these selections", data=payload, file_name=filename, help="This template changes automatically when you change the batch or vessel options above.")
+
 
 
 # ==========================================================
@@ -187,6 +265,7 @@ time_unit = st.sidebar.selectbox(
 scale = st.sidebar.selectbox(
     "Release values are given as", ["Percent (0 to 100)", "Fraction (0 to 1)"],
 )
+# Batch and vessel options use the same two independent choices as the main app.
 shape = st.sidebar.selectbox(
     "Dosage form shape", ["Tablet (cylinder)", "Sphere", "Thin film (slab)"],
     help="Used only to read the Korsmeyer-Peppas n value, because the limits depend on shape.",
@@ -196,28 +275,74 @@ time_label = "Time (" + time_unit + ")"
 # ==========================================================
 # UPLOAD AND CALCULATIONS
 # ==========================================================
+st.subheader("Input options")
+input_mode = st.radio(
+    "Batch input format",
+    ["Single batch", "Multiple batches (same worksheet)"],
+    horizontal=True,
+)
+vessel_mode = st.radio(
+    "Vessel / replicate calculations",
+    ["Without vessels", "With vessels / replicates"],
+    horizontal=True,
+)
+multiple_batches = input_mode == "Multiple batches (same worksheet)"
+with_vessels = vessel_mode == "With vessels / replicates"
+show_file_instructions(input_mode, vessel_mode, time_unit)
 uploaded = st.file_uploader(
-    "Upload your Excel or CSV file (first column = time, other columns = cumulative release)",
+    "Upload your Excel or CSV file using the selected format",
     type=["xlsx", "csv"],
     key="release_file",
 )
 
 if uploaded is None:
-    show_welcome()
+    st.info("Upload a file to start the release analysis.")
     st.stop()
 
-info, problem = read_release_file(uploaded, scale.startswith("Fraction"))
+info, problem = read_release_file(
+    uploaded, scale.startswith("Fraction"), multiple_batches, with_vessels
+)
 if problem is not None:
     st.error(problem)
     st.stop()
 
+batch_names = info["batch_names"]
+if multiple_batches:
+    st.success(f"Detected {len(batch_names)} batch(es): " + ", ".join(batch_names))
+    selected_batch = st.selectbox("Select batch for detailed analysis", batch_names)
+    # Compare the mean release profiles of all batches in one overview.
+    overview_rows = []
+    fig_batches, ax_batches = plt.subplots(figsize=(8, 4))
+    for batch_name in batch_names:
+        batch_info = info["batches"][batch_name]
+        batch_data = batch_info["data"]
+        mean_profile = batch_data[batch_info["columns"]].mean(axis=1)
+        overview_rows.append({
+            "Batch": batch_name,
+            "Number of vessels": len(batch_info["columns"]) if with_vessels else "Not applicable",
+            "Final release (%)": round(float(mean_profile.iloc[-1]), 2) if len(mean_profile) else np.nan,
+            "Valid timepoints": len(batch_data),
+        })
+        ax_batches.plot(batch_data["Time"], mean_profile, marker="o", linewidth=2, label=batch_name)
+    ax_batches.set_xlabel(time_label)
+    ax_batches.set_ylabel("Cumulative drug release (%)")
+    ax_batches.set_title("Batch-wise release profile comparison")
+    ax_batches.grid(alpha=0.3)
+    ax_batches.legend()
+    st.subheader("Batch overview")
+    st.dataframe(pd.DataFrame(overview_rows), use_container_width=True)
+    st.pyplot(fig_batches)
+else:
+    selected_batch = batch_names[0]
+
+info = info["batches"][selected_batch]
 data = info["data"]
 vessel_cols = info["columns"]
 if info["zero_removed"] > 0:
     st.info("Rows with time zero were ignored, as is usual for release model fitting.")
 if info["dropped"]:
     st.warning(
-        "These timepoints were left out because at least one column had no value: "
+        "These timepoints were left out because at least one selected release column had no value: "
         + ", ".join(format(x, "g") for x in info["dropped"]) + "."
     )
 
@@ -226,14 +351,8 @@ table = pd.DataFrame({
     "Percent_Release": data[vessel_cols].mean(axis=1),
 })
 if len(table) < 3:
-    st.error("At least 3 valid timepoints after time zero are needed.")
+    st.error("At least 3 valid timepoints after time zero are needed for the selected batch.")
     st.stop()
-
-F = table["Percent_Release"]
-if F.max() > 105:
-    st.warning("Release above 100 percent is not physically possible. Check your values, or check whether they are fractions (0 to 1) instead of percent.")
-if not F.is_monotonic_increasing:
-    st.warning("The release goes down between some timepoints. Check for typing errors or sampling problems.")
 
 models, n_value, b_value = fit_models(table)
 ranked = models[models["Model"] != "Korsmeyer-Peppas"]
@@ -241,8 +360,14 @@ ranked = ranked.sort_values("R_squared", ascending=False).reset_index(drop=True)
 best = ranked.loc[0]
 
 last_t = table["Time"].iloc[-1]
-last_F = F.iloc[-1]
+last_F = table["Percent_Release"].iloc[-1]
 t50 = time_to_percent(table, 50)
+
+F = table["Percent_Release"]
+if F.max() > 105:
+    st.warning("Release above 100 percent is not physically possible. Check your values, or check whether they are fractions (0 to 1) instead of percent.")
+if not F.is_monotonic_increasing:
+    st.warning("The release goes down between some timepoints. Check for typing errors or sampling problems.")
 
 # ---------- Summary cards ----------
 st.subheader("Summary")
@@ -553,7 +678,10 @@ with tab_results:
     display["Mean release (%)"] = F.round(3)
     display = display.rename(columns={"Time": time_label}).round(3)
     st.dataframe(display)
-    st.caption("When there are several release columns, the mean of the columns is used for every result in this tool.")
+    st.caption(
+        f"Detailed results shown for {selected_batch}. "
+        + ("The mean of its vessel columns is used for model fitting." if with_vessels else "This batch has one release profile.")
+    )
 
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
@@ -641,7 +769,7 @@ with tab_results:
     st.caption("This explanation comes from curve fitting. It suggests a mechanism but does not prove it. To confirm it, you could measure how the tablet swells and erodes, look at it under a microscope, or test how the release changes with the medium.")
 
     # ---------- Replicates ----------
-    if len(vessel_cols) >= 2:
+    if with_vessels and len(vessel_cols) >= 2:
         st.divider()
         st.header("📈 Replicate statistics (mean, SD and CV)")
         test_ok, test_count = show_replicates("Test product", data, vessel_cols, TEAL, time_unit, "test")
@@ -699,13 +827,19 @@ with tab_explain:
     with st.container(border=True):
         st.markdown("**Step 1: reading your file**")
         st.write(
-            "The first column was used as time and the other column(s) as cumulative release. "
-            "Empty rows, text entries and time-zero rows were ignored."
+            ("The first column was used as time. " +
+            ("The remaining columns were grouped by batch and vessel." if multiple_batches and with_vessels else
+             "Each batch column was analysed separately." if multiple_batches else
+             "The remaining columns were treated as vessels." if with_vessels else
+             "The second column was used as the release profile.") + " " +
+            "Empty rows, text entries and time-zero rows were ignored.")
         )
     with st.container(border=True):
         st.markdown("**Step 2: one profile**")
-        if len(vessel_cols) >= 2:
-            st.write(f"You gave {len(vessel_cols)} release columns, so their mean at each timepoint was used.")
+        if with_vessels:
+            st.write(f"You gave {len(vessel_cols)} vessel columns for {selected_batch}, so their mean at each timepoint was used.")
+        elif multiple_batches:
+            st.write(f"You selected {selected_batch}; its release column was used as the profile.")
         else:
             st.write("You gave one release column, so it was used as the profile.")
     with st.container(border=True):
@@ -742,12 +876,25 @@ with tab_compare:
     if ref_file is None:
         st.info("Upload the reference file to calculate f1 and f2. Both files need the same timepoints.")
     else:
-        ref_info, ref_problem = read_release_file(ref_file, scale.startswith("Fraction"))
+        ref_info, ref_problem = read_release_file(
+            ref_file, scale.startswith("Fraction"), multiple_batches, with_vessels
+        )
         if ref_problem is not None:
             st.error(ref_problem)
         else:
-            ref_data = ref_info["data"]
-            ref_cols = ref_info["columns"]
+            ref_batch_names = ref_info["batch_names"]
+            if multiple_batches:
+                default_ref = selected_batch if selected_batch in ref_batch_names else ref_batch_names[0]
+                ref_batch = st.selectbox(
+                    "Select reference batch to compare with " + selected_batch,
+                    ref_batch_names,
+                    index=ref_batch_names.index(default_ref),
+                )
+            else:
+                ref_batch = ref_batch_names[0]
+            ref_batch_info = ref_info["batches"][ref_batch]
+            ref_data = ref_batch_info["data"]
+            ref_cols = ref_batch_info["columns"]
             ref = pd.DataFrame({
                 "Time": ref_data["Time"],
                 "Percent_Release": ref_data[ref_cols].mean(axis=1),
@@ -829,7 +976,7 @@ with tab_compare:
                         f"An f2 of 50 corresponds to an average difference of about 10 percent."
                     )
 
-                if len(vessel_cols) >= 2 and len(ref_cols) >= 2:
+                if with_vessels and len(vessel_cols) >= 2 and len(ref_cols) >= 2:
                     ref_ok, ref_count = show_replicates(
                         "Reference product", ref_data, ref_cols, ORANGE, time_unit, "reference"
                     )
